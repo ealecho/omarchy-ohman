@@ -1,0 +1,897 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Lightweight Ohman hardware client for the Omarchy shell plugin.
+
+Speaks Ohman's HelperProtocol directly over /run/ohman/helper.sock
+(no standalone Ohman GUI required, no root required beyond group 'ohman').
+"""
+
+import glob
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+SOCKET_PATH = os.environ.get("OHMAN_HELPER_SOCKET") or "/run/ohman/helper.sock"
+STATE_DIR = Path.home() / ".config" / "ohman"
+STATE_FILE = STATE_DIR / "omarchy-plugin.json"
+
+# HelperProtocol constants (src/linux/Helper.cs)
+OP_STATUS = 1
+OP_MAILBOX = 2
+OP_MSR_READ = 5
+OP_SUBSCRIBE = 7
+OP_ENERGY = 8
+
+STATUS_OK = 0
+STATUS_EVENT = 0x80
+MAX_FRAME = 8192
+
+# HP WMI BIOS constants (src/Hardware.cs & src/Lighting.cs)
+CMD_BIOS_READ = 1
+CMD_BIOS_WRITE = 2
+CMD_DEFAULT = 0x20008
+CMD_LIGHTING = 0x20009
+
+OP_FAN_COUNT = 0x10       # Also firmware keep-alive trigger (manual/max only!)
+OP_SET_MODE = 0x1A        # in {0xFF, mode, fanControlByBios, 0}
+OP_GPU_POWER_GET = 0x21   # out4 {cTGP, PPAB, DState, PeakTemp}
+OP_GPU_POWER_SET = 0x22   # in {cTGP, PPAB, DState, PeakTemp}
+OP_TEMP = 0x23            # in {sensor_idx, 0, 0, 0} out4 -> degC (1 = ambient)
+OP_MAX_FAN_GET = 0x26     # out4 -> bit 0
+OP_MAX_FAN_SET = 0x27     # in {1|0}
+OP_SYSTEM_DATA = 0x28     # out128
+OP_FAN_LEVEL_GET = 0x2D   # out128 -> [fan1, fan2] x100 RPM
+OP_FAN_LEVEL_SET = 0x2E   # in 128 bytes: [fan1, fan2, 0...]
+OP_FAN_TABLE_GET = 0x2F   # out128 -> [count, entries, {f1, f2, db}...]
+OP_GPU_MODE = 0x52        # under CMD_BIOS_READ / CMD_BIOS_WRITE
+
+OP_LIGHT_INFO = 0x01
+OP_COLOR_GET = 0x02
+OP_COLOR_SET = 0x03
+OP_LIGHT_GET = 0x04
+OP_LIGHT_SET = 0x05
+COLOR_OFFSET = 25
+ON_FLAG = 0x80
+
+ABSOLUTE_FAN_FLOOR = 18   # Matches Hardware.cs: 0 = off, else >= 18
+
+# Thermal-policy v1 bytes (verified on board 8C58)
+V1_MODES = {
+    "eco": 0x30,
+    "balanced": 0x30,
+    "performance": 0x31,
+    "cool": 0x50,
+}
+
+V0_MODES = {
+    "eco": 0x02,
+    "balanced": 0x00,
+    "performance": 0x01,
+    "cool": 0x02,
+}
+
+POWER_PROFILE_MAP = {
+    "eco": "power-saver",
+    "cool": "balanced",
+    "balanced": "balanced",
+    "performance": "performance",
+}
+
+Z4 = b"\x00\x00\x00\x00"
+
+
+class HelperError(RuntimeError):
+    pass
+
+
+class HelperClient:
+    def __init__(self, path: str = SOCKET_PATH, timeout: float = 3.0):
+        self.path = path
+        self.timeout = timeout
+        self.sock = None
+
+    def __enter__(self):
+        self.connect()
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        try:
+            s.connect(self.path)
+        except OSError as exc:
+            s.close()
+            raise HelperError(f"cannot connect to {self.path}: {exc}") from exc
+        self.sock = s
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def _read_exact(self, n: int) -> bytes:
+        chunks = []
+        got = 0
+        while got < n:
+            part = self.sock.recv(n - got)
+            if not part:
+                raise HelperError("helper closed connection")
+            chunks.append(part)
+            got += len(part)
+        return b"".join(chunks)
+
+    def _write_frame(self, op: int, payload: bytes = b""):
+        frame = struct.pack("<IB", 1 + len(payload), op) + payload
+        self.sock.sendall(frame)
+
+    def _read_frame(self):
+        head = self._read_exact(4)
+        (length,) = struct.unpack("<I", head)
+        if length < 1 or length > MAX_FRAME:
+            raise HelperError(f"invalid frame length {length}")
+        body = self._read_exact(length)
+        return body[0], body[1:]
+
+    def request(self, op: int, payload: bytes = b"") -> bytes:
+        self._write_frame(op, payload)
+        status, data = self._read_frame()
+        if status != STATUS_OK:
+            msg = data.decode("utf-8", errors="replace").strip() or f"status {status}"
+            raise HelperError(msg)
+        return data
+
+    def status(self) -> dict:
+        raw = self.request(OP_STATUS).decode("utf-8", errors="replace")
+        out = {}
+        for line in raw.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip()
+        return out
+
+    def mailbox(self, cmd: int, cmd_type: int, data: bytes, out_size: int):
+        payload = struct.pack("<IIII", cmd, cmd_type, out_size, len(data)) + data
+        reply = self.request(OP_MAILBOX, payload)
+        if len(reply) < 4:
+            raise HelperError("short mailbox reply")
+        (rc,) = struct.unpack("<I", reply[:4])
+        return rc, reply[4:]
+
+    def bios_call(self, cmd_type: int, data: bytes, out_size: int, cmd: int = CMD_DEFAULT) -> bytes:
+        rc, out = self.mailbox(cmd, cmd_type, data, out_size)
+        if rc != 0:
+            raise HelperError(f"BIOS rc={rc} for 0x{cmd:X}/0x{cmd_type:02X}")
+        return out
+
+
+def read_text(path: str) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def load_state() -> dict:
+    defaults = {
+        "mode": "balanced",
+        "fanMode": "auto",
+        "manualPct": 45,
+        "syncPowerProfile": True,
+        "thermalGuard": True,
+        "guardEngaged": False,
+        "pendingGpuMode": None,
+        "rgbLevel": 100,
+        "rgbBaseZones": None,
+        "rgbAutoBlanked": False,
+        "rgbAutoOff": True,
+        "rgbIdleTimeout": 5,
+    }
+    try:
+        if STATE_FILE.exists():
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                defaults.update(data)
+    except (OSError, ValueError):
+        pass
+    return defaults
+
+
+def save_state(state: dict):
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        pass
+
+
+def is_on_battery() -> bool:
+    for p in glob.glob("/sys/class/power_supply/*/type"):
+        if read_text(p) == "Mains":
+            online = read_text(str(Path(p).parent / "online"))
+            if online in ("0", "1"):
+                return online == "0"
+    return False
+
+
+def read_cpu_temp() -> int | None:
+    # Prefer coretemp Package id 0
+    for name_path in sorted(glob.glob("/sys/class/hwmon/hwmon*/name")):
+        if read_text(name_path) == "coretemp":
+            hw = Path(name_path).parent
+            val = read_text(str(hw / "temp1_input"))
+            if val.isdigit():
+                return int(val) // 1000
+    # Fallback to x86_pkg_temp or acpitz
+    for tz in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+        ztype = read_text(f"{tz}/type")
+        if ztype in ("x86_pkg_temp", "acpitz"):
+            val = read_text(f"{tz}/temp")
+            if val.isdigit():
+                return int(val) // 1000
+    return None
+
+
+def read_hwmon_fans() -> tuple[int | None, int | None]:
+    for name_path in sorted(glob.glob("/sys/class/hwmon/hwmon*/name")):
+        if read_text(name_path) == "hp":
+            hw = Path(name_path).parent
+            f1 = read_text(str(hw / "fan1_input"))
+            f2 = read_text(str(hw / "fan2_input"))
+            return (
+                int(f1) if f1.isdigit() else None,
+                int(f2) if f2.isdigit() else None,
+            )
+    return None, None
+
+
+def nvidia_runtime_status() -> str:
+    for vendor_path in glob.glob("/sys/bus/pci/devices/*/vendor"):
+        if read_text(vendor_path).lower() == "0x10de":
+            dev = Path(vendor_path).parent
+            cls = read_text(str(dev / "class")).lower()
+            if cls.startswith("0x03"):  # Display controller
+                return read_text(str(dev / "power/runtime_status")) or "active"
+    return "none"
+
+
+def read_gpu_telemetry(allow_wake: bool = False) -> dict:
+    rt = nvidia_runtime_status()
+    if rt == "none":
+        return {"present": False, "state": "none"}
+    if rt == "suspended" and not allow_wake:
+        return {"present": True, "state": "asleep", "temp": None, "watts": None, "limitWatts": None}
+    try:
+        res = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,temperature.gpu,power.draw,power.limit",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
+            if len(parts) >= 4:
+                def pfloat(s):
+                    try:
+                        return round(float(s), 1)
+                    except ValueError:
+                        return None
+
+                def pint(s):
+                    try:
+                        return int(round(float(s)))
+                    except ValueError:
+                        return None
+
+                return {
+                    "present": True,
+                    "state": "active",
+                    "name": parts[0].replace("NVIDIA GeForce ", ""),
+                    "temp": pint(parts[1]),
+                    "watts": pfloat(parts[2]),
+                    "limitWatts": pfloat(parts[3]),
+                }
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {"present": True, "state": rt, "temp": None, "watts": None, "limitWatts": None}
+
+
+def get_power_profile() -> str:
+    try:
+        res = subprocess.run(
+            ["powerprofilesctl", "get"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def set_power_profile(profile: str):
+    try:
+        subprocess.run(
+            ["powerprofilesctl", "set", profile],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def get_system_data(client: HelperClient) -> dict:
+    info = {
+        "policy": 1,
+        "swFan": True,
+        "defaultPl4": 159,
+        "gpuModesMask": 3,
+        "baseTdp": 30,
+    }
+    try:
+        d = client.bios_call(OP_SYSTEM_DATA, Z4, 128)
+        if len(d) >= 9 and any(b != 0 for b in d):
+            info["policy"] = d[3]
+            info["swFan"] = bool(d[4] & 1)
+            info["defaultPl4"] = d[5]
+            info["gpuModesMask"] = d[7]
+            info["baseTdp"] = d[8]
+    except HelperError:
+        pass
+    return info
+
+
+def get_fan_max_level(client: HelperClient) -> int:
+    try:
+        d = client.bios_call(OP_FAN_TABLE_GET, Z4, 128)
+        if len(d) >= 2:
+            n = min(d[1], 40)
+            top = 0
+            for i in range(n):
+                o = 2 + 3 * i
+                if o + 1 >= len(d):
+                    break
+                top = max(top, d[o], d[o + 1])
+            if top > 0:
+                return top
+    except HelperError:
+        pass
+    return 57
+
+
+def clamp_fan_level(pct: int, max_level: int) -> int:
+    pct = max(0, min(100, int(pct)))
+    if pct == 0:
+        return 0
+    raw = round(pct * max_level / 100.0)
+    return max(ABSOLUTE_FAN_FLOOR, min(max_level, raw))
+
+
+def set_fan_levels(client: HelperClient, lvl1: int, lvl2: int):
+    buf = bytearray(128)
+    buf[0] = max(0, min(255, lvl1))
+    buf[1] = max(0, min(255, lvl2))
+    client.bios_call(OP_FAN_LEVEL_SET, bytes(buf), 0)
+
+
+def firmware_backlight_level(client: HelperClient) -> int:
+    try:
+        light = client.bios_call(OP_LIGHT_GET, b"\x00", 128, cmd=CMD_LIGHTING)
+        if light:
+            lv = light[0] & 0x7F
+            if 1 <= lv <= 100:
+                return lv
+    except HelperError:
+        pass
+    return 100
+
+
+def read_lighting(client: HelperClient, state: dict | None = None) -> dict:
+    try:
+        table = client.bios_call(OP_COLOR_GET, Z4, 128, cmd=CMD_LIGHTING)
+        light = client.bios_call(OP_LIGHT_GET, b"\x00", 128, cmd=CMD_LIGHTING)
+        b = light[0] if light else 0
+        on = bool(b & ON_FLAG)
+        hw_zones = []
+        for i in range(4):
+            off = COLOR_OFFSET + 3 * i
+            if off + 2 < len(table):
+                hw_zones.append(f"#{table[off]:02X}{table[off+1]:02X}{table[off+2]:02X}")
+            else:
+                hw_zones.append("#FFFFFF")
+        saved_level = int((state or {}).get("rgbLevel", 100))
+        saved_level = max(10, min(100, saved_level))
+        base_zones = (state or {}).get("rgbBaseZones")
+        if not (isinstance(base_zones, list) and len(base_zones) == 4):
+            base_zones = hw_zones
+        return {
+            "available": True,
+            "on": on,
+            "level": saved_level,
+            "zones": base_zones,
+            "hwZones": hw_zones,
+        }
+    except HelperError:
+        return {"available": False, "on": False, "level": 100, "zones": []}
+
+
+def cmd_status(include_full: bool = False) -> dict:
+    state = load_state()
+    model = read_text("/sys/class/dmi/id/product_name") or "HP OMEN"
+    board = read_text("/sys/class/dmi/id/board_name") or ""
+    cpu_temp = read_cpu_temp()
+    hw_f1, hw_f2 = read_hwmon_fans()
+    on_bat = is_on_battery()
+
+    out = {
+        "connected": False,
+        "error": "",
+        "model": model.replace("Gaming Laptop ", ""),
+        "board": board,
+        "cpuTemp": cpu_temp,
+        "ambientTemp": None,
+        "fan1Rpm": hw_f1,
+        "fan2Rpm": hw_f2,
+        "fanMaxLevel": 57,
+        "maxFan": False,
+        "onBattery": on_bat,
+        "platformProfile": get_power_profile(),
+        "gpu": read_gpu_telemetry(allow_wake=False),
+        "gpuPower": {"customTgp": False, "ppab": False, "dState": 1, "peakTemp": 87, "preset": "base"},
+        "gpuMode": 0,
+        "gpuModesMask": 3,
+        "lighting": {"available": False, "on": False, "level": 100, "zones": []},
+        "saved": state,
+    }
+
+    try:
+        with HelperClient() as c:
+            out["connected"] = True
+            sys_data = get_system_data(c)
+            out["gpuModesMask"] = sys_data["gpuModesMask"]
+            out["fanMaxLevel"] = get_fan_max_level(c)
+
+            # Ambient temp (BIOS 0x23 sensor 1)
+            try:
+                td = c.bios_call(OP_TEMP, bytes([1, 0, 0, 0]), 4)
+                if td:
+                    out["ambientTemp"] = td[0]
+            except HelperError:
+                pass
+
+            # Fan levels (fallback if hwmon missing)
+            try:
+                fl = c.bios_call(OP_FAN_LEVEL_GET, Z4, 128)
+                if len(fl) >= 2:
+                    if out["fan1Rpm"] is None:
+                        out["fan1Rpm"] = fl[0] * 100
+                    if out["fan2Rpm"] is None:
+                        out["fan2Rpm"] = fl[1] * 100
+            except HelperError:
+                pass
+
+            # Max fan flag
+            try:
+                mf = c.bios_call(OP_MAX_FAN_GET, Z4, 4)
+                out["maxFan"] = bool(mf and (mf[0] & 1))
+            except HelperError:
+                pass
+
+            # Reconcile max fan state if toggled externally
+            if out["maxFan"] and state.get("fanMode") != "max" and not state.get("guardEngaged"):
+                state["fanMode"] = "max"
+                save_state(state)
+
+            if include_full:
+                # GPU power (0x21)
+                try:
+                    gp = c.bios_call(OP_GPU_POWER_GET, Z4, 4)
+                    if len(gp) >= 4:
+                        ctgp = gp[0] != 0
+                        ppab = gp[1] != 0
+                        preset = "custom" if ctgp else ("boost" if ppab else "base")
+                        out["gpuPower"] = {
+                            "customTgp": ctgp,
+                            "ppab": ppab,
+                            "dState": gp[2],
+                            "peakTemp": gp[3] or 87,
+                            "preset": preset,
+                        }
+                except HelperError:
+                    pass
+
+                # Graphics mode (0x52)
+                try:
+                    gm = c.bios_call(OP_GPU_MODE, Z4, 4, cmd=CMD_BIOS_READ)
+                    if gm:
+                        out["gpuMode"] = gm[0] & 0x7F
+                except HelperError:
+                    pass
+
+                # 4-zone RGB lighting
+                out["lighting"] = read_lighting(c, state)
+
+            out["saved"] = state
+    except HelperError as exc:
+        out["error"] = str(exc)
+
+    return out
+
+
+def cmd_set_mode(mode: str, sync_profile: bool):
+    mode = mode.lower()
+    if mode not in V1_MODES:
+        raise HelperError(f"unknown mode '{mode}'")
+    state = load_state()
+    on_bat = is_on_battery()
+    with HelperClient() as c:
+        sys_data = get_system_data(c)
+        table = V1_MODES if sys_data["policy"] == 1 else V0_MODES
+        mode_byte = table[mode]
+        # Clear max fan when changing mode if user wasn't explicitly holding max
+        if state.get("fanMode") == "auto":
+            c.bios_call(OP_MAX_FAN_SET, bytes([0]), 0)
+        c.bios_call(OP_SET_MODE, bytes([0xFF, mode_byte, 1 if on_bat else 0, 0]), 0)
+        # Re-apply manual fan speed if in manual mode
+        if state.get("fanMode") == "manual" and not state.get("guardEngaged"):
+            max_lvl = get_fan_max_level(c)
+            lvl = clamp_fan_level(state.get("manualPct", 45), max_lvl)
+            set_fan_levels(c, lvl, lvl)
+            c.bios_call(OP_FAN_COUNT, Z4, 4)
+
+    state["mode"] = mode
+    state["syncPowerProfile"] = sync_profile
+    save_state(state)
+
+    if sync_profile and mode in POWER_PROFILE_MAP:
+        set_power_profile(POWER_PROFILE_MAP[mode])
+
+
+def cmd_set_fan(fan_mode: str, pct: int | None = None):
+    fan_mode = fan_mode.lower()
+    state = load_state()
+    on_bat = is_on_battery()
+
+    with HelperClient() as c:
+        sys_data = get_system_data(c)
+        table = V1_MODES if sys_data["policy"] == 1 else V0_MODES
+        mode_byte = table.get(state.get("mode", "balanced"), 0x30)
+
+        if fan_mode == "auto":
+            c.bios_call(OP_MAX_FAN_SET, bytes([0]), 0)
+            c.bios_call(OP_SET_MODE, bytes([0xFF, mode_byte, 1 if on_bat else 0, 0]), 0)
+            state["fanMode"] = "auto"
+            state["guardEngaged"] = False
+        elif fan_mode == "max":
+            c.bios_call(OP_MAX_FAN_SET, bytes([1]), 0)
+            c.bios_call(OP_FAN_COUNT, Z4, 4)
+            state["fanMode"] = "max"
+            state["guardEngaged"] = False
+        elif fan_mode == "manual":
+            if pct is None:
+                pct = int(state.get("manualPct", 45))
+            pct = max(0, min(100, int(pct)))
+            max_lvl = get_fan_max_level(c)
+            lvl = clamp_fan_level(pct, max_lvl)
+            c.bios_call(OP_MAX_FAN_SET, bytes([0]), 0)
+            set_fan_levels(c, lvl, lvl)
+            c.bios_call(OP_FAN_COUNT, Z4, 4)
+            state["fanMode"] = "manual"
+            state["manualPct"] = pct
+            state["guardEngaged"] = False
+        else:
+            raise HelperError(f"unknown fan mode '{fan_mode}'")
+
+    save_state(state)
+
+
+def cmd_keepalive(thermal_guard: bool):
+    state = load_state()
+    fan_mode = state.get("fanMode", "auto")
+    if fan_mode not in ("manual", "max"):
+        return
+
+    cpu_temp = read_cpu_temp() or 0
+    with HelperClient() as c:
+        ambient = 0
+        try:
+            td = c.bios_call(OP_TEMP, bytes([1, 0, 0, 0]), 4)
+            if td:
+                ambient = td[0]
+        except HelperError:
+            pass
+
+        if fan_mode == "manual" and thermal_guard:
+            engaged = bool(state.get("guardEngaged", False))
+            if not engaged and (cpu_temp >= 95 or ambient >= 62):
+                c.bios_call(OP_MAX_FAN_SET, bytes([1]), 0)
+                c.bios_call(OP_FAN_COUNT, Z4, 4)
+                state["guardEngaged"] = True
+                save_state(state)
+                return
+            if engaged and cpu_temp <= 85 and ambient <= 54:
+                c.bios_call(OP_MAX_FAN_SET, bytes([0]), 0)
+                max_lvl = get_fan_max_level(c)
+                lvl = clamp_fan_level(state.get("manualPct", 45), max_lvl)
+                set_fan_levels(c, lvl, lvl)
+                c.bios_call(OP_FAN_COUNT, Z4, 4)
+                state["guardEngaged"] = False
+                save_state(state)
+                return
+            if engaged:
+                c.bios_call(OP_FAN_COUNT, Z4, 4)
+                return
+
+        if fan_mode == "manual":
+            max_lvl = get_fan_max_level(c)
+            lvl = clamp_fan_level(state.get("manualPct", 45), max_lvl)
+            set_fan_levels(c, lvl, lvl)
+            c.bios_call(OP_FAN_COUNT, Z4, 4)
+        elif fan_mode == "max":
+            c.bios_call(OP_FAN_COUNT, Z4, 4)
+
+
+def cmd_set_gpu_power(preset: str):
+    preset = preset.lower()
+    if preset == "base":
+        ctgp, ppab = False, False
+    elif preset == "boost":
+        ctgp, ppab = False, True
+    elif preset == "custom":
+        ctgp, ppab = True, True
+    else:
+        raise HelperError(f"unknown gpu power preset '{preset}'")
+
+    with HelperClient() as c:
+        peak = 87
+        try:
+            gp = c.bios_call(OP_GPU_POWER_GET, Z4, 4)
+            if len(gp) >= 4 and gp[3] > 0:
+                peak = gp[3]
+        except HelperError:
+            pass
+        c.bios_call(
+            OP_GPU_POWER_SET,
+            bytes([1 if ctgp else 0, 1 if ppab else 0, 1, peak]),
+            0,
+        )
+
+
+def cmd_set_gpu_mode(mode_name: str):
+    mode_map = {"hybrid": 0, "discrete": 1, "optimus": 2, "igpu": 3}
+    mode_name = mode_name.lower()
+    if mode_name not in mode_map:
+        raise HelperError(f"unknown graphics mode '{mode_name}'")
+    val = mode_map[mode_name]
+
+    with HelperClient() as c:
+        rc, _ = c.mailbox(CMD_BIOS_WRITE, OP_GPU_MODE, bytes([val & 0x7F, 0, 0, 0]), 0)
+        # rc 6 on HP BIOS mailbox means "accepted, restart to apply" (Hardware.cs)
+        if rc not in (0, 6):
+            raise HelperError(f"BIOS rc={rc} for graphics mode")
+
+    state = load_state()
+    state["pendingGpuMode"] = mode_name
+    save_state(state)
+
+
+def parse_hex_color(s: str) -> tuple[int, int, int]:
+    s = s.strip().lstrip("#")
+    if re.fullmatch(r"[0-9A-Fa-f]{8}", s):
+        s = s[2:]
+    if not re.fullmatch(r"[0-9A-Fa-f]{6}", s):
+        raise HelperError(f"invalid hex color '{s}'")
+    return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+
+
+def apply_lighting(client: HelperClient, base_zones: list[str], on: bool, level: int):
+    """Apply 4-zone RGB matching Ohman's Engine.cs: brightness scales RGB channels,
+    then OP_LIGHT_SET (0x20009/0x05) commits on/off with FirmwareLevel().
+    When turning off, also zero the hardware RGB table so firmware revisions that
+    ignore the 0x64 off flag still physically turn the LEDs off."""
+    level = max(10, min(100, int(level)))
+    fw_lvl = firmware_backlight_level(client)
+    table = bytearray(client.bios_call(OP_COLOR_GET, Z4, 128, cmd=CMD_LIGHTING))
+    if len(table) < 128:
+        table.extend(bytes(128 - len(table)))
+    if on:
+        scale = level / 100.0
+        for z in range(4):
+            r, g, b = parse_hex_color(base_zones[z])
+            off = COLOR_OFFSET + 3 * z
+            table[off] = max(0, min(255, int(round(r * scale))))
+            table[off + 1] = max(0, min(255, int(round(g * scale))))
+            table[off + 2] = max(0, min(255, int(round(b * scale))))
+    else:
+        for z in range(4):
+            off = COLOR_OFFSET + 3 * z
+            table[off] = 0
+            table[off + 1] = 0
+            table[off + 2] = 0
+    client.bios_call(OP_COLOR_SET, bytes(table[:128]), 4, cmd=CMD_LIGHTING)
+    v = (fw_lvl & 0x7F) | (ON_FLAG if on else 0)
+    client.bios_call(OP_LIGHT_SET, bytes([v, 0, 0, 0]), 4, cmd=CMD_LIGHTING)
+
+
+def cmd_set_rgb_power(on_str: str, level: int | None = None):
+    on = on_str.lower() in ("1", "true", "on", "yes")
+    state = load_state()
+    with HelperClient() as c:
+        cur = read_lighting(c, state)
+        base_zones = list(cur["zones"]) if cur.get("zones") and len(cur["zones"]) == 4 else ["#FFFFFF"] * 4
+        next_level = int(state.get("rgbLevel", 100)) if level is None else int(level)
+        next_level = max(10, min(100, next_level))
+        apply_lighting(c, base_zones, on, next_level)
+    state["rgbBaseZones"] = base_zones
+    state["rgbLevel"] = next_level
+    state["rgbAutoBlanked"] = False
+    save_state(state)
+
+
+def cmd_set_rgb_color(zone_spec: str, hex_color: str):
+    r, g, b = parse_hex_color(hex_color)
+    norm_hex = f"#{r:02X}{g:02X}{b:02X}"
+    state = load_state()
+    with HelperClient() as c:
+        cur = read_lighting(c, state)
+        base_zones = list(cur["zones"]) if cur.get("zones") and len(cur["zones"]) == 4 else ["#FFFFFF"] * 4
+        if zone_spec.lower() == "all":
+            targets = [0, 1, 2, 3]
+        else:
+            z = int(zone_spec)
+            if z < 0 or z > 3:
+                raise HelperError(f"invalid zone {z}")
+            targets = [z]
+        for z in targets:
+            base_zones[z] = norm_hex
+        level = max(10, min(100, int(state.get("rgbLevel", 100))))
+        apply_lighting(c, base_zones, True, level)
+    state["rgbBaseZones"] = base_zones
+    state["rgbLevel"] = level
+    state["rgbAutoBlanked"] = False
+    save_state(state)
+
+
+def cmd_rgb_idle_off():
+    state = load_state()
+    with HelperClient() as c:
+        cur = read_lighting(c, state)
+        if not cur.get("available"):
+            return
+        # Only blank if currently lit; leave deliberate manual-off alone.
+        if not cur.get("on"):
+            return
+        base_zones = list(cur["zones"]) if cur.get("zones") and len(cur["zones"]) == 4 else ["#FFFFFF"] * 4
+        level = max(10, min(100, int(state.get("rgbLevel", 100))))
+        apply_lighting(c, base_zones, False, level)
+        state["rgbBaseZones"] = base_zones
+        state["rgbAutoBlanked"] = True
+        save_state(state)
+
+
+def cmd_rgb_idle_restore():
+    state = load_state()
+    if not state.get("rgbAutoBlanked"):
+        return
+    with HelperClient() as c:
+        cur = read_lighting(c, state)
+        if not cur.get("available"):
+            return
+        base_zones = list(cur["zones"]) if cur.get("zones") and len(cur["zones"]) == 4 else ["#FFFFFF"] * 4
+        level = max(10, min(100, int(state.get("rgbLevel", 100))))
+        apply_lighting(c, base_zones, True, level)
+    state["rgbAutoBlanked"] = False
+    save_state(state)
+
+
+def cmd_set_rgb_idle(seconds: int):
+    state = load_state()
+    seconds = max(0, min(3600, int(seconds)))
+    if seconds == 0:
+        state["rgbAutoOff"] = False
+        was_blanked = bool(state.get("rgbAutoBlanked"))
+        save_state(state)
+        if was_blanked:
+            cmd_rgb_idle_restore()
+    else:
+        state["rgbAutoOff"] = True
+        state["rgbIdleTimeout"] = seconds
+        save_state(state)
+
+
+def cmd_watch_keys():
+    """Subscribe to ohman-helper hotkey events and print 'omen-key' on press."""
+    with HelperClient(timeout=None) as c:
+        c.request(OP_SUBSCRIBE)
+        sys.stdout.write("ready\n")
+        sys.stdout.flush()
+        while True:
+            status, payload = c._read_frame()
+            if status == STATUS_EVENT and len(payload) >= 8:
+                ev_id, ev_data = struct.unpack("<II", payload[:8])
+                # HP OMEN key on 8C58 / HP WMI hotkeys (id=29, data=8613)
+                if ev_id == 29 and ev_data == 8613:
+                    sys.stdout.write("omen-key\n")
+                    sys.stdout.flush()
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print(json.dumps({"error": "missing command"}))
+        return 1
+
+    cmd = args[0]
+    try:
+        if cmd == "status":
+            full = "--full" in args[1:]
+            print(json.dumps(cmd_status(include_full=full), separators=(",", ":")))
+        elif cmd == "set-mode" and len(args) >= 2:
+            sync = "--no-sync" not in args[2:]
+            cmd_set_mode(args[1], sync_profile=sync)
+            print(json.dumps(cmd_status(include_full=True), separators=(",", ":")))
+        elif cmd == "set-fan" and len(args) >= 2:
+            pct = int(args[2]) if len(args) >= 3 else None
+            cmd_set_fan(args[1], pct)
+            print(json.dumps(cmd_status(include_full=True), separators=(",", ":")))
+        elif cmd == "keepalive":
+            guard = "--no-guard" not in args[1:]
+            cmd_keepalive(thermal_guard=guard)
+            print(json.dumps(cmd_status(include_full=False), separators=(",", ":")))
+        elif cmd == "set-gpu-power" and len(args) >= 2:
+            cmd_set_gpu_power(args[1])
+            print(json.dumps(cmd_status(include_full=True), separators=(",", ":")))
+        elif cmd == "set-gpu-mode" and len(args) >= 2:
+            cmd_set_gpu_mode(args[1])
+            print(json.dumps(cmd_status(include_full=True), separators=(",", ":")))
+        elif cmd == "set-rgb-power" and len(args) >= 2:
+            lvl = int(args[2]) if len(args) >= 3 else None
+            cmd_set_rgb_power(args[1], lvl)
+            print(json.dumps(cmd_status(include_full=True), separators=(",", ":")))
+        elif cmd == "set-rgb-color" and len(args) >= 3:
+            cmd_set_rgb_color(args[1], args[2])
+            print(json.dumps(cmd_status(include_full=True), separators=(",", ":")))
+        elif cmd == "rgb-idle-off":
+            cmd_rgb_idle_off()
+            print(json.dumps(cmd_status(include_full=True), separators=(",", ":")))
+        elif cmd == "rgb-idle-restore":
+            cmd_rgb_idle_restore()
+            print(json.dumps(cmd_status(include_full=True), separators=(",", ":")))
+        elif cmd == "set-rgb-idle" and len(args) >= 2:
+            cmd_set_rgb_idle(int(args[1]))
+            print(json.dumps(cmd_status(include_full=True), separators=(",", ":")))
+        elif cmd == "watch-keys":
+            cmd_watch_keys()
+        else:
+            print(json.dumps({"error": f"unknown command: {' '.join(args)}"}))
+            return 1
+        return 0
+    except Exception as exc:
+        print(json.dumps({"connected": False, "error": str(exc)}))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
