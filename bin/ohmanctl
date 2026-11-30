@@ -196,6 +196,7 @@ def load_state() -> dict:
         "rgbAutoBlanked": False,
         "rgbAutoOff": True,
         "rgbIdleTimeout": 5,
+        "lastPlatformProfile": None,
     }
     try:
         if STATE_FILE.exists():
@@ -504,6 +505,33 @@ def cmd_status(include_full: bool = False) -> dict:
                 state["fanMode"] = "max"
                 save_state(state)
 
+            # Detect external power-profile changes (e.g. Omarchy's built-in Power menu)
+            ppd = out["platformProfile"]
+            if ppd:
+                prev_ppd = state.get("lastPlatformProfile")
+                if prev_ppd is None:
+                    state["lastPlatformProfile"] = ppd
+                    save_state(state)
+                elif ppd != prev_ppd:
+                    ext_mode = {
+                        "power-saver": "eco",
+                        "balanced": "balanced",
+                        "performance": "performance",
+                    }.get(ppd)
+                    state["lastPlatformProfile"] = ppd
+                    if ext_mode:
+                        state["mode"] = ext_mode
+                    # If user had Manual fans active, hp-wmi's platform_profile write
+                    # can reset BIOS fans to auto — re-assert the manual target immediately.
+                    if state.get("fanMode") == "manual" and not state.get("guardEngaged"):
+                        try:
+                            lvl = clamp_fan_level(state.get("manualPct", 45), out["fanMaxLevel"])
+                            set_fan_levels(c, lvl, lvl)
+                            c.bios_call(OP_FAN_COUNT, Z4, 4)
+                        except HelperError:
+                            pass
+                    save_state(state)
+
             if include_full:
                 # GPU power (0x21)
                 try:
@@ -546,6 +574,13 @@ def cmd_set_mode(mode: str, sync_profile: bool):
         raise HelperError(f"unknown mode '{mode}'")
     state = load_state()
     on_bat = is_on_battery()
+
+    # Sync power-profiles-daemon FIRST so intel_pstate EPP updates before we write
+    # the HP BIOS mode byte — otherwise PPD's platform_profile write (e.g. 'balanced')
+    # would immediately overwrite HP BIOS modes like Cool (0x50).
+    if sync_profile and mode in POWER_PROFILE_MAP:
+        set_power_profile(POWER_PROFILE_MAP[mode])
+
     with HelperClient() as c:
         sys_data = get_system_data(c)
         table = V1_MODES if sys_data["policy"] == 1 else V0_MODES
@@ -563,10 +598,8 @@ def cmd_set_mode(mode: str, sync_profile: bool):
 
     state["mode"] = mode
     state["syncPowerProfile"] = sync_profile
+    state["lastPlatformProfile"] = POWER_PROFILE_MAP[mode] if (sync_profile and mode in POWER_PROFILE_MAP) else get_power_profile()
     save_state(state)
-
-    if sync_profile and mode in POWER_PROFILE_MAP:
-        set_power_profile(POWER_PROFILE_MAP[mode])
 
 
 def cmd_set_fan(fan_mode: str, pct: int | None = None):
