@@ -314,18 +314,30 @@ def read_gpu_telemetry(allow_wake: bool = False) -> dict:
     return {"present": True, "state": rt, "temp": None, "watts": None, "limitWatts": None}
 
 
+PPD_SERVICE = "org.freedesktop.UPower.PowerProfiles"
+PPD_PATH = "/org/freedesktop/UPower/PowerProfiles"
+PPD_IFACE = "org.freedesktop.UPower.PowerProfiles"
+
+
 def get_power_profile() -> str:
+    # Query power-profiles-daemon directly via busctl instead of spawning
+    # `powerprofilesctl get`: on CPython 3.14 + PyGObject, GLib's background
+    # `gdbus` thread can run `pygobject_data_free` -> `PyGILState_Ensure`
+    # after interpreter finalization (`gilstate_tss_set` fatal error / SIGABRT).
     try:
         res = subprocess.run(
-            ["powerprofilesctl", "get"],
+            ["busctl", "--json=short", "get-property", PPD_SERVICE, PPD_PATH, PPD_IFACE, "ActiveProfile"],
             capture_output=True,
             text=True,
             timeout=1.5,
             check=False,
         )
-        if res.returncode == 0:
-            return res.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
+        if res.returncode == 0 and res.stdout.strip():
+            payload = json.loads(res.stdout)
+            data = payload.get("data")
+            if isinstance(data, str):
+                return data.strip()
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
         pass
     return ""
 
@@ -333,7 +345,7 @@ def get_power_profile() -> str:
 def set_power_profile(profile: str):
     try:
         subprocess.run(
-            ["powerprofilesctl", "set", profile],
+            ["busctl", "set-property", PPD_SERVICE, PPD_PATH, PPD_IFACE, "ActiveProfile", "s", profile],
             capture_output=True,
             text=True,
             timeout=2.0,

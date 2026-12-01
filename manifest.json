@@ -40,7 +40,7 @@
         "key": "syncPowerProfile",
         "type": "boolean",
         "label": "Sync system power profile",
-        "description": "Keep powerprofilesctl aligned when changing Ohman performance modes.",
+        "description": "Keep power-profiles-daemon aligned when changing Ohman performance modes.",
         "defaultValue": true
       },
       {
